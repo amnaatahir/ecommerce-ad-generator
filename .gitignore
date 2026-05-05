@@ -1,0 +1,23 @@
+venv/
+.venv/
+env/
+__pycache__/
+mlruns/
+mlartifacts/
+*.db
+*.sqlite
+*.pyc
+*.pyo
+.cache/
+.pytest_cache/
+.DS_Store
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
+
+# Generated creatives
+out.png
+out.jpg
+*.out.png
