@@ -4,18 +4,19 @@ This module owns all the pixel-pushing. Given a :class:`Product`, a
 template name and a size name it composes a finished ad image with
 Pillow and writes it to disk (or returns the in-memory ``Image``).
 
-This first cut handles the background (solid or vertical gradient) and
-fitting an optional product image into a panel. Text drawing is added
-in later changes.
+This revision adds word-wrapping and auto-shrinking headline typography
+on top of the background/image composition. Price, tagline, CTA and the
+sale badge follow in a later change.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Tuple, Union
+from typing import List, Optional, Tuple, Union
 
 from PIL import Image, ImageDraw
 
+from .fonts import load_font
 from .palette import Palette, get_palette
 from .templates import Size, Template, get_size, get_template
 
@@ -61,6 +62,80 @@ def _make_background(size: Size, palette: Palette) -> Image.Image:
     return Image.new("RGB", size.dimensions, palette.bg_top)
 
 
+def _text_size(draw: ImageDraw.ImageDraw, text: str, font) -> Tuple[int, int]:
+    """Width/height of a single line, tolerant of Pillow versions."""
+    if hasattr(draw, "textbbox"):
+        left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
+        return right - left, bottom - top
+    return draw.textsize(text, font=font)  # type: ignore[attr-defined]
+
+
+def _wrap(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> List[str]:
+    """Greedy word-wrap ``text`` to fit ``max_width`` pixels."""
+    words = text.split()
+    if not words:
+        return [""]
+    lines: List[str] = []
+    current = words[0]
+    for word in words[1:]:
+        candidate = f"{current} {word}"
+        if _text_size(draw, candidate, font)[0] <= max_width:
+            current = candidate
+        else:
+            lines.append(current)
+            current = word
+    lines.append(current)
+    return lines
+
+
+def _fit_font(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    start_px: int,
+    max_width: int,
+    *,
+    bold: bool,
+    max_lines: int = 3,
+    min_px: int = 12,
+) -> Tuple[object, List[str]]:
+    """Pick the largest font size where ``text`` wraps within bounds."""
+    px = max(min_px, int(start_px))
+    while px >= min_px:
+        font = load_font(px, bold=bold)
+        lines = _wrap(draw, text, font, max_width)
+        if len(lines) <= max_lines and all(
+            _text_size(draw, ln, font)[0] <= max_width for ln in lines
+        ):
+            return font, lines
+        px = int(px * 0.92) - 1
+    font = load_font(min_px, bold=bold)
+    return font, _wrap(draw, text, font, max_width)
+
+
+def _draw_lines(
+    draw: ImageDraw.ImageDraw,
+    lines: List[str],
+    font,
+    xy: Tuple[int, int],
+    fill: RGB,
+    *,
+    align: str,
+    box_width: int,
+    line_spacing: float = 1.12,
+) -> int:
+    """Draw wrapped lines; return the y just below the block."""
+    x, y = xy
+    for line in lines:
+        w, h = _text_size(draw, line, font)
+        if align == "center":
+            lx = x + (box_width - w) // 2
+        else:
+            lx = x
+        draw.text((lx, y), line, font=font, fill=fill)
+        y += int(h * line_spacing)
+    return y
+
+
 def _place_product_image(
     canvas: Image.Image,
     image_path: str,
@@ -102,17 +177,30 @@ def compose(
     width, height = canvas_size.dimensions
     short_edge = min(width, height)
     margin = int(short_edge * 0.075)
+    content_w = width - 2 * margin
 
     img = _make_background(canvas_size, pal).convert("RGB")
-    ImageDraw.Draw(img)  # reserved for text drawing in later changes
+    draw = ImageDraw.Draw(img)
 
+    text_top = margin
     if product.image_path:
         panel_h = int(height * (0.46 if canvas_size.is_portrait else 0.40))
         panel = (margin, margin, width - margin, margin + panel_h)
         try:
             _place_product_image(img, product.image_path, panel)
+            text_top = margin + panel_h + int(short_edge * 0.03)
         except (OSError, IOError, ValueError):
-            pass
+            text_top = margin
+
+    headline = product.name.upper() if tmpl.uppercase_headline else product.name
+    align = tmpl.align
+
+    head_font, head_lines = _fit_font(
+        draw, headline, int(short_edge * tmpl.headline_scale), content_w,
+        bold=True, max_lines=3,
+    )
+    _draw_lines(draw, head_lines, head_font, (margin, text_top), pal.text,
+                align=align, box_width=content_w)
 
     return img
 
