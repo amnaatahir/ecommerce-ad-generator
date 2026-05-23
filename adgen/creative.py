@@ -4,9 +4,15 @@ This module owns all the pixel-pushing. Given a :class:`Product`, a
 template name and a size name it composes a finished ad image with
 Pillow and writes it to disk (or returns the in-memory ``Image``).
 
-This revision adds word-wrapping and auto-shrinking headline typography
-on top of the background/image composition. Price, tagline, CTA and the
-sale badge follow in a later change.
+The layout is intentionally simple and robust:
+
+  * paint a solid or vertical-gradient background from the palette,
+  * optionally place the product image, fitted into a panel,
+  * draw an optional discount badge (``sale`` template),
+  * draw headline, price, tagline and a CTA "button",
+
+with word wrapping and auto-shrinking so text never overflows the
+canvas.
 """
 
 from __future__ import annotations
@@ -67,6 +73,7 @@ def _text_size(draw: ImageDraw.ImageDraw, text: str, font) -> Tuple[int, int]:
     if hasattr(draw, "textbbox"):
         left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
         return right - left, bottom - top
+    # very old Pillow
     return draw.textsize(text, font=font)  # type: ignore[attr-defined]
 
 
@@ -136,6 +143,18 @@ def _draw_lines(
     return y
 
 
+def _rounded_rect(
+    draw: ImageDraw.ImageDraw,
+    box: Tuple[int, int, int, int],
+    radius: int,
+    fill: RGB,
+) -> None:
+    if hasattr(draw, "rounded_rectangle"):
+        draw.rounded_rectangle(box, radius=radius, fill=fill)
+    else:  # pragma: no cover - ancient Pillow
+        draw.rectangle(box, fill=fill)
+
+
 def _place_product_image(
     canvas: Image.Image,
     image_path: str,
@@ -166,7 +185,12 @@ def compose(
     size: Union[str, Size, None] = None,
     palette: Union[str, Palette, None] = None,
 ) -> Image.Image:
-    """Render ``product`` into a Pillow image and return it."""
+    """Render ``product`` into a Pillow image and return it.
+
+    ``template``/``size``/``palette`` accept either a name or the
+    resolved object. When ``palette`` is omitted the template's default
+    palette is used.
+    """
     tmpl = template if isinstance(template, Template) else get_template(template)
     canvas_size = size if isinstance(size, Size) else get_size(size)
     if isinstance(palette, Palette):
@@ -182,6 +206,7 @@ def compose(
     img = _make_background(canvas_size, pal).convert("RGB")
     draw = ImageDraw.Draw(img)
 
+    # Optional product image occupies the upper portion of the canvas.
     text_top = margin
     if product.image_path:
         panel_h = int(height * (0.46 if canvas_size.is_portrait else 0.40))
@@ -190,17 +215,45 @@ def compose(
             _place_product_image(img, product.image_path, panel)
             text_top = margin + panel_h + int(short_edge * 0.03)
         except (OSError, IOError, ValueError):
+            # Missing/broken image: just skip it, keep the text layout.
             text_top = margin
+
+    # Discount badge (top-right) for sale-style templates.
+    if tmpl.show_badge and tmpl.badge_text:
+        _draw_badge(draw, tmpl.badge_text, (width - margin, margin), short_edge, pal)
 
     headline = product.name.upper() if tmpl.uppercase_headline else product.name
     align = tmpl.align
 
+    y = text_top
     head_font, head_lines = _fit_font(
         draw, headline, int(short_edge * tmpl.headline_scale), content_w,
         bold=True, max_lines=3,
     )
-    _draw_lines(draw, head_lines, head_font, (margin, text_top), pal.text,
-                align=align, box_width=content_w)
+    y = _draw_lines(draw, head_lines, head_font, (margin, y), pal.text,
+                    align=align, box_width=content_w)
+
+    if product.price:
+        y += int(short_edge * 0.02)
+        price_font = load_font(int(short_edge * tmpl.price_scale), bold=True)
+        pw, ph = _text_size(draw, product.price, price_font)
+        px = margin + (content_w - pw) // 2 if align == "center" else margin
+        draw.text((px, y), product.price, font=price_font, fill=pal.accent)
+        y += int(ph * 1.2)
+
+    if product.tagline:
+        y += int(short_edge * 0.01)
+        tag_font, tag_lines = _fit_font(
+            draw, product.tagline, int(short_edge * tmpl.tagline_scale), content_w,
+            bold=False, max_lines=3,
+        )
+        y = _draw_lines(draw, tag_lines, tag_font, (margin, y), pal.muted,
+                        align=align, box_width=content_w)
+
+    # CTA button pinned near the bottom.
+    cta_text = product.cta or tmpl.cta_text
+    if cta_text:
+        _draw_cta(draw, cta_text, canvas_size, margin, short_edge, pal, align)
 
     return img
 
@@ -216,3 +269,53 @@ def render(
     img = compose(product, template=template, size=size, palette=palette)
     img.save(out)
     return out
+
+
+def _draw_badge(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    top_right: Tuple[int, int],
+    short_edge: int,
+    palette: Palette,
+) -> None:
+    font = load_font(int(short_edge * 0.045), bold=True)
+    tw, th = _text_size(draw, text, font)
+    pad = int(short_edge * 0.022)
+    diameter = max(tw, th) + 2 * pad
+    x1, y1 = top_right
+    x0, y0 = x1 - diameter, y1
+    draw.ellipse((x0, y0, x1, y0 + diameter), fill=palette.accent)
+    draw.text(
+        (x0 + (diameter - tw) // 2, y0 + (diameter - th) // 2),
+        text, font=font, fill=palette.on_accent,
+    )
+
+
+def _draw_cta(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    canvas_size: Size,
+    margin: int,
+    short_edge: int,
+    palette: Palette,
+    align: str,
+) -> None:
+    width, height = canvas_size.dimensions
+    font = load_font(int(short_edge * 0.040), bold=True)
+    tw, th = _text_size(draw, text, font)
+    pad_x = int(short_edge * 0.045)
+    pad_y = int(short_edge * 0.030)
+    btn_w = tw + 2 * pad_x
+    btn_h = th + 2 * pad_y
+    by1 = height - margin
+    by0 = by1 - btn_h
+    if align == "center":
+        bx0 = (width - btn_w) // 2
+    else:
+        bx0 = margin
+    bx1 = bx0 + btn_w
+    _rounded_rect(draw, (bx0, by0, bx1, by1), radius=btn_h // 2, fill=palette.accent)
+    draw.text(
+        (bx0 + (btn_w - tw) // 2, by0 + (btn_h - th) // 2),
+        text, font=font, fill=palette.on_accent,
+    )
